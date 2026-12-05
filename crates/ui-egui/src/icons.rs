@@ -44,6 +44,8 @@ icons! {
     Polygon,
     Star,
     Image,
+    /// A layer with a video fill: the image mark's frame with a play triangle in it.
+    Video,
     Pen,
     Pencil,
     Text,
@@ -167,6 +169,8 @@ icons! {
     Detach,
     Variable,
     Clock,
+    /// A branch of a file: a vertical stem with a second track forking off it.
+    Branch,
     Eraser,
     /// Variable width: a stroke swelling in the middle with a width handle above and below.
     VariableWidth,
@@ -241,6 +245,10 @@ icons! {
     Vote,
     /// A measurement: a dimension line with arrowheads between two end ticks.
     Measure,
+    /// A box with an arrow leaving it at the top right (open in a window of its own), and with
+    /// one coming back into it (return it).
+    PopOut,
+    PopIn,
 }
 
 /// Points along a circular arc from angle `a0` to `a1` (radians, y down: increasing is clockwise).

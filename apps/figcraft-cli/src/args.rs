@@ -14,7 +14,9 @@ use figcraft_doc::{PrintSettings, VdCompat};
 ///
 /// Files: .figcraft (native), .penpot (Penpot 2.x), .json (FigCraft or REST API file JSON), .fig
 /// (best effort; `info` lists what wasn't imported), .sketch (Sketch 48 or newer, best effort),
-/// .svg, .png/.jpg/.webp/.gif/.bmp (open as an image layer).
+/// .xd (Adobe XD, best effort),
+/// .svg, .png/.jpg/.webp/.gif/.bmp (open as an image layer), camera raw files such as .rw2, .cr2,
+/// .cr3, .nef, .arw, .raf, .orf and .dng (developed as shot into an image layer).
 #[derive(Parser)]
 #[command(
     name = "figcraft-cli",
@@ -37,6 +39,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     Info(InfoArgs),
+    Diff(DiffArgs),
     Export(ExportArgs),
     Convert(ConvertArgs),
     Render(RenderArgs),
@@ -76,6 +79,26 @@ pub struct InfoArgs {
     #[arg(value_name = "FILE")]
     pub file: String,
     /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub roots: RootArgs,
+}
+
+/// Compare what two files hold, counted by kind (exit 1 when a count differs)
+///
+/// Counts layers by type, fills, strokes, effects, prototype interactions and flows, variable
+/// bindings, style links, styles by kind, variables, collections, modes, images and comments, and
+/// prints the counts that differ. Use it on a file and its round trip to see what a save kept.
+#[derive(Args)]
+pub struct DiffArgs {
+    /// The first document
+    #[arg(value_name = "A")]
+    pub a: String,
+    /// The second document
+    #[arg(value_name = "B")]
+    pub b: String,
+    /// Print JSON: both files' counts and the ones that differ
     #[arg(long)]
     pub json: bool,
     #[command(flatten)]
@@ -124,6 +147,15 @@ pub struct ExportArgs {
     /// (exact) or dropped without notes (ignore)
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
     pub vd_compat: VdCompat,
+    /// Write nothing and fail (exit 1, listing why) when the export would leave out or change
+    /// content. For fig, penpot and xml, the formats that report what they can't hold
+    #[arg(long)]
+    pub strict: bool,
+    /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
+    /// layer, the default), flutter (name.png, 2.0x/ and 3.0x/), ios (name.imageset/ with its
+    /// Contents.json) or android (drawable-mdpi/ to drawable-xxxhdpi/). <OUT> is a folder
+    #[arg(long, value_name = "flat|flutter|ios|android", value_parser = layout, conflicts_with_all = ["format", "scale"])]
+    pub layout: Option<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -156,6 +188,10 @@ pub struct ConvertArgs {
     /// Allow OUT to be the file IN, replacing it
     #[arg(long)]
     pub in_place: bool,
+    /// Write nothing and fail (exit 1, listing why) when OUT would leave out or change content.
+    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    #[arg(long)]
+    pub strict: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -196,6 +232,10 @@ pub struct RunArgs {
     /// Allow --out to be the --in file, replacing it
     #[arg(long, requires_all = ["input", "out"])]
     pub in_place: bool,
+    /// Write nothing and fail (exit 1, listing why) when --out would leave out or change content.
+    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    #[arg(long, requires = "out")]
+    pub strict: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -211,20 +251,34 @@ pub struct CommandsArgs {
     pub filter: Option<String>,
 }
 
-/// Serve MCP on stdio: headless, or attached to a running app
+/// Serve MCP on stdio: the open app, headless, or attached to a running app
 ///
-/// The automation roots confine the headless session's file access. A server started with
-/// --attach is confined by the app it attaches to: start that app with `figcraft --control PORT`
-/// and the same roots.
+/// While the ArtCraft Launcher's AI agents switch lets agents use FigCraft, each call goes to the
+/// open FigCraft window (started when it is closed), otherwise to a session without a window, which
+/// uses the automation roots or else the agent folders. Without the switch, the automation roots
+/// confine the headless session's file access and are required. A server started with --attach is
+/// confined by the app it attaches to: start that app with `figcraft --control PORT` and the same
+/// roots.
 #[derive(Args)]
 pub struct McpArgs {
-    /// Attach to the app started with `figcraft --control PORT`; a bare port means 127.0.0.1:PORT.
-    /// Refuses the automation roots
+    /// Deprecated, goes in a future release: plain `mcp` finds the open window while the ArtCraft
+    /// Launcher lets agents use FigCraft. Attaches to the app started with `figcraft --control
+    /// PORT`; a bare port means 127.0.0.1:PORT. Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,
+    /// Never use the open app: a session without a window, confined to the automation roots
+    #[arg(long, conflicts_with_all = ["attach", "when_closed"])]
+    pub headless: bool,
+    /// While agents may use FigCraft but it is closed: start it, serve a headless session, or fail
+    /// (default: the app's When FigCraft is closed setting)
+    #[arg(long, value_name = "launch|headless|error", value_parser = when_closed, conflicts_with = "attach")]
+    pub when_closed: Option<figcraft_engine::WhenAppClosed>,
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,
+    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable)
+    #[arg(long = "automation-allow-server", value_name = "URL", conflicts_with = "attach")]
+    pub automation_allow_servers: Vec<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -299,10 +353,18 @@ enum ValueError {
     VdCompat,
     #[error("expected png, jpg, svg, webp, pdf, xml, fig or penpot")]
     Format,
+    #[error("expected flat, flutter, ios or android")]
+    Layout,
     #[error("expected whole numbers, like 1000,10_000")]
     WholeNumber,
     #[error("expected a port number or host:port")]
     Attach,
+    #[error("expected launch, headless or error")]
+    WhenClosed,
+}
+
+fn when_closed(s: &str) -> Result<figcraft_engine::WhenAppClosed, ValueError> {
+    figcraft_engine::WhenAppClosed::parse(s).ok_or(ValueError::WhenClosed)
 }
 
 fn scale(s: &str) -> Result<f64, ValueError> {
@@ -337,6 +399,12 @@ fn format(s: &str) -> Result<String, ValueError> {
         "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "penpot" => Ok(f),
         _ => Err(ValueError::Format),
     }
+}
+
+/// `--layout`, any case; `file.exportLayers` reads the same names.
+fn layout(s: &str) -> Result<String, ValueError> {
+    let l = s.to_ascii_lowercase();
+    matches!(l.as_str(), "flat" | "flutter" | "ios" | "android").then_some(l).ok_or(ValueError::Layout)
 }
 
 fn whole_number(s: &str) -> Result<usize, ValueError> {
@@ -462,7 +530,9 @@ mod tests {
         // The defaults, and `--out` for `-o`.
         let Command::Export(a) = ok(&["export", "app.figcraft", "--out=exports/"]) else { panic!("export") };
         assert_eq!((a.out.as_str(), a.format.as_deref(), a.scale.scale, a.print().bleed), ("exports/", None, 1.0, 0.0));
-        assert_eq!(a.vd_compat, figcraft_doc::VdCompat::default());
+        assert_eq!((a.vd_compat, a.layout.as_deref()), (figcraft_doc::VdCompat::default(), None));
+        let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "assets/", "--layout", "iOS"]) else { panic!("export") };
+        assert_eq!(a.layout.as_deref(), Some("ios"));
     }
 
     #[test]
@@ -556,6 +626,10 @@ mod tests {
             (&["export", "a", "-o", "b", "--bleed", "3in"], ValueValidation),
             (&["export", "a", "-o", "b", "--vd-compat", "sloppy"], ValueValidation),
             (&["export", "a", "-o", "b", "--format", "bmp"], ValueValidation),
+            (&["export", "a", "-o", "b", "--layout", "windows"], ValueValidation),
+            // A layout picks the format and the scales itself.
+            (&["export", "a", "-o", "b", "--layout", "ios", "--format", "svg"], ArgumentConflict),
+            (&["export", "a", "-o", "b", "--layout", "android", "--scale", "2"], ArgumentConflict),
             (&["export", "a", "-o", "b", "--page", "A", "--page", "B"], ArgumentConflict),
             (&["perf", "--shapes", "lots"], UnknownArgument),
             (&["perf", "--layers", "10,x"], ValueValidation),
@@ -570,6 +644,7 @@ mod tests {
             (&["mcp", "--attach", "7979", "--timeout", "601"], ValueValidation),
             (&["mcp", "--timeout", "300"], MissingRequiredArgument),
             (&["mcp", "--attach", "7979", "--automation-read-root", "."], ArgumentConflict),
+            (&["mcp", "--attach", "7979", "--automation-allow-server", "wss://figcraft.example.com/"], ArgumentConflict),
             (&["mcp", "--automation-write-root"], InvalidValue),
             (&["mcp", "stray"], UnknownArgument),
             (&["convert", "a"], MissingRequiredArgument),
@@ -603,12 +678,30 @@ mod tests {
             assert_eq!(e.as_ref().map(clap::Error::kind), Some(ErrorKind::DisplayHelp), "{args:?}");
             assert_eq!(e.map(|e| e.exit_code()), Some(0), "{args:?}");
         }
+
         // The help is the subcommand's, even after a mistake.
         let help = try_parse(&["plugin", "publish", "--bogus", "--help"]).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(help.contains("Usage: figcraft-cli plugin publish"), "{help}");
         // After `--`, `-h` is a file name.
         let Command::Info(a) = ok(&["info", "--", "-h"]) else { panic!("info") };
         assert_eq!(a.file, "-h");
+    }
+
+    #[test]
+    fn mcp_accepts_repeated_server_allowlists() {
+        let Command::Mcp(a) = ok(&[
+            "mcp",
+            "--automation-read-root",
+            "in",
+            "--automation-write-root",
+            "out",
+            "--automation-allow-server",
+            "wss://figcraft.example.com/",
+            "--automation-allow-server=wss://team.example.com/design/",
+        ]) else {
+            panic!("mcp")
+        };
+        assert_eq!(a.automation_allow_servers, ["wss://figcraft.example.com/", "wss://team.example.com/design/"]);
     }
 
     /// Every subcommand's help renders and documents each of its options.

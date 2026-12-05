@@ -65,6 +65,47 @@ fn a_clip_edge_on_a_pixel_boundary_clips_the_same_in_every_render() {
         assert_same(&pix, &render_view(&smaller, page, &shown, &opts).unwrap(), &format!("lod {lod}"));
     }
 }
+/// What a patched render reports as changed ([`Retained::patched`]) takes in every pixel that
+/// differs from the image before: whoever holds that image needs no more to have the new one.
+#[test]
+fn a_patched_render_says_where_it_differs_from_the_one_before() {
+    let mut d = Document::new("patched");
+    let page = d.first_page().unwrap();
+    let back = d.create(page, NodeKind::Rectangle, "Back", 0.0, 0.0, 200.0, 140.0).unwrap();
+    d.get_mut(back).unwrap().fills = vec![Paint::solid(Color::from_hex("F4F6F5").unwrap())];
+    let shape = d.create(page, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Shape", 30.0, 30.0, 72.0, 49.0).unwrap();
+    d.get_mut(shape).unwrap().fills = vec![Paint::solid(Color::from_hex("7FAE9C").unwrap())];
+    let v = View { origin: (0.0, 0.0), scale: 3.0, width: 600, height: 400 };
+    let doc = Arc::new(d);
+    let mut r = Retained::default();
+    r.render(&doc, page, &v, &Options::default()).unwrap();
+    assert!(r.patched().is_none(), "a full render");
+    let before = r.image().unwrap().clone();
+    let mut d2 = (*doc).clone();
+    d2.get_mut(shape).unwrap().height = 30.0;
+    let d2 = Arc::new(d2);
+    let (_, after, work) = r.render(&d2, page, &v, &Options::default()).unwrap();
+    let after = after.clone();
+    let areas = r.patched().expect("patched in place").to_vec();
+    let Work::Partial { pixels } = work else { panic!("{work:?}") };
+    assert_eq!(areas.iter().map(|a| u64::from(a[2]) * u64::from(a[3])).sum::<u64>(), pixels);
+    let w = after.width() as usize;
+    let (mut differ, mut outside) = (0, 0);
+    for (i, (a, b)) in before.data().chunks_exact(4).zip(after.data().chunks_exact(4)).enumerate() {
+        if a != b {
+            differ += 1;
+            let (x, y) = ((i % w) as u32, (i / w) as u32);
+            outside += usize::from(!areas.iter().any(|&[ax, ay, aw, ah]| x >= ax && y >= ay && x < ax + aw && y < ay + ah));
+        }
+    }
+    assert!(differ > 1000 && outside == 0, "{differ} pixels differ, {outside} of them outside {areas:?}");
+    // The same again: nothing to hand over. A pan: every pixel moved.
+    r.render(&d2, page, &v, &Options::default()).unwrap();
+    assert_eq!(r.patched(), Some(&[][..]));
+    r.render(&d2, page, &View { origin: (2.0, 0.0), ..v }, &Options::default()).unwrap();
+    assert!(r.patched().is_none(), "a pan");
+}
+
 /// A closed zigzag of `2 * teeth + 2` points, 240 × 120 units at (20, 20): a ridge.
 fn ridge(d: &mut Document, page: NodeId, teeth: usize) -> NodeId {
     let mut pts = vec![figcraft_geom::Point::new(0.0, 120.0)];
@@ -73,7 +114,7 @@ fn ridge(d: &mut Document, page: NodeId, teeth: usize) -> NodeId {
     }
     pts.push(figcraft_geom::Point::new(240.0, 120.0));
     let network = figcraft_doc::VectorNetwork::from_points(&pts, true);
-    let id = d.create(page, NodeKind::Vector { network }, "Ridge", 20.0, 20.0, 240.0, 120.0).unwrap();
+    let id = d.create(page, NodeKind::Vector { network: network.into() }, "Ridge", 20.0, 20.0, 240.0, 120.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::from_hex("7FAE9C").unwrap())];
     id
 }
@@ -197,4 +238,66 @@ fn a_moved_point_with_a_scaled_vector_redraws_all_of_it() {
     }
     move_point(&mut d2, id, 6, (2.0, -3.5));
     check(&mut r, &Arc::new(d2), page, &v, "scaled, a point moved");
+}
+
+/// A shape edited inside a card with a drop shadow: the card's shadow is cast from its outline,
+/// which the shape can't change, so only the shape's area is drawn again. (The card's whole
+/// area was, shadow and all: at a zoom where the card is larger than the view, every frame of
+/// a drag was a full render.)
+#[test]
+fn an_edit_inside_a_card_with_a_shadow_redraws_the_edited_layer_only() {
+    let c = crate::zoom_bench_tests::card(true);
+    let v = View { origin: (488.0, 372.0), scale: 3.0, width: 600, height: 400 };
+    let doc = Arc::new(c.doc.clone());
+    let mut r = Retained::default();
+    check(&mut r, &doc, c.page, &v, "first");
+    let mut d2 = (*doc).clone();
+    d2.get_mut(c.shape).unwrap().height = 30.0;
+    let d2 = Arc::new(d2);
+    let (_, _, work) = r.render(&d2, c.page, &v, &Options::default()).unwrap();
+    // The shape is 72 x 49 units, 216 x 147 pixels here; the card and its shadow fill the view.
+    let Work::Partial { pixels } = work else { panic!("a full render: {work:?}") };
+    assert!(pixels < 230 * 160, "{pixels} pixels drawn again");
+    check(&mut r, &d2, c.page, &v, "edited");
+}
+
+/// Zoomed out with levels of detail a shadow is cast from its layer's pixels, and those change
+/// with what its children paint: a child on the layer's edge changes the edge's pixels, and
+/// with them the shadow, away from the child.
+#[test]
+fn an_edit_inside_a_layer_whose_shadow_is_cast_from_its_pixels_redraws_the_shadow() {
+    let mut d = Document::new("lod");
+    let page = d.first_page().unwrap();
+    let f = d.create(page, NodeKind::Frame, "F", 101.0, 100.0, 60.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("F4F6F5").unwrap())];
+    n.clip = false;
+    n.effects.push(Effect {
+        kind: EffectKind::DropShadow(figcraft_doc::Shadow {
+            color: Color::BLACK,
+            offset: (100.0, 0.0),
+            radius: 0.0,
+            show_behind: true,
+            ..Default::default()
+        }),
+        visible: true,
+    });
+    let c = d.create(f, NodeKind::Rectangle, "C", 0.0, 0.0, 40.0, 40.0).unwrap();
+    d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    let opts = Options { lod: true, ..Default::default() };
+    let v = View { origin: (0.0, 0.0), scale: 0.5, width: 200, height: 150 };
+    let same = |r: &mut Retained, doc: &Arc<Document>, what: &str| {
+        let (shown, pix, work) = r.render(doc, page, &v, &opts).unwrap();
+        let pix = pix.clone();
+        // To the pixel: what differs here is one column of the shadow, less than `assert_same` lets pass.
+        let full = render_view(doc, page, &shown, &opts).unwrap();
+        let differ = pix.data().iter().zip(full.data()).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "{what} ({work:?})");
+    };
+    let doc = Arc::new(d);
+    let mut r = Retained::default();
+    same(&mut r, &doc, "first");
+    let mut d2 = (*doc).clone();
+    d2.get_mut(c).unwrap().visible = false;
+    same(&mut r, &Arc::new(d2), "the child hidden");
 }

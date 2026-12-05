@@ -1,6 +1,7 @@
-//! `#join=` and `?control` in the page's URL, and the server the page names for itself.
+//! `#join=`, `?control` and `?save=managed` in the page's URL, and the server the page names for
+//! itself.
 
-use crate::query::{control, join_link, page_server};
+use crate::query::{confirms_saves, control, join_link, page_server};
 
 #[test]
 fn join_takes_the_rest_of_the_fragment() {
@@ -30,13 +31,15 @@ fn an_overlong_link_is_ignored() {
 
 #[test]
 fn control_is_opt_in() {
-    assert!(control("?control"));
-    assert!(control("?webgl&control=1"), "after other entries, with a value");
-    assert!(control("control"), "no leading ?");
-    assert!(!control(""));
-    assert!(!control("?"));
-    assert!(!control("?webgl"));
-    assert!(!control("?nocontrol&controls"), "only the whole entry name");
+    assert!(control("?control", false));
+    assert!(control("?webgl&control=1", false), "after other entries, with a value");
+    assert!(control("control", false), "no leading ?");
+    assert!(!control("", false));
+    assert!(!control("?", false));
+    assert!(!control("?webgl", false));
+    assert!(!control("?nocontrol&controls", false), "only the whole entry name");
+    assert!(control("", true), "the canvas asks for it: no query entry needed");
+    assert!(control("?webgl", true));
 }
 
 #[test]
@@ -81,4 +84,15 @@ fn a_page_rejects_server_delimiters_that_endpoint_parsing_would_strip() {
         assert!(figcraft_collab_net::Endpoint::parse(&server).is_ok(), "the parser cleans {server:?}");
         assert_eq!(page_server(&server), None, "{server:?} must not replace the default server");
     }
+}
+
+#[test]
+fn confirmed_saves_are_opt_in() {
+    assert!(confirms_saves("?host=parent&save=managed", None));
+    assert!(confirms_saves("save=managed", None), "no leading ?");
+    assert!(confirms_saves("", Some("managed")), "a page host's canvas attribute");
+    for search in ["", "?host=parent", "?save", "?save=", "?save=auto", "?save=managedx", "?xsave=managed", "?save=Managed"] {
+        assert!(!confirms_saves(search, None), "{search:?}");
+    }
+    assert!(!confirms_saves("?host=parent", Some("auto")));
 }

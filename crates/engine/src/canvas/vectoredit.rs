@@ -9,7 +9,11 @@
 
 #[cfg(test)]
 mod align_tests;
+#[cfg(test)]
+mod alt_tests;
 pub mod ops;
+#[cfg(test)]
+mod pen_wobble_tests;
 pub(crate) mod point_snap;
 mod pointer;
 #[cfg(test)]
@@ -341,7 +345,7 @@ pub fn ensure_vector(doc: &mut Document, id: NodeId) -> Result<()> {
         }
     }
     let node = doc.get_mut(id)?;
-    node.kind = NodeKind::Vector { network: net };
+    node.kind = NodeKind::Vector { network: net.into() };
     node.children.clear();
     if matches!(n.kind, NodeKind::Line) {
         node.stroke.align = StrokeAlign::Center;

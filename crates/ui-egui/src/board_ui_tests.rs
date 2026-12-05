@@ -14,7 +14,7 @@ use crate::layers_drag_tests::Ui;
 use crate::live_tests::{flat, has_text, text_center};
 use crate::shortcuts_tests::press;
 
-fn click(u: &mut Ui, p: Pos2) {
+pub(crate) fn click(u: &mut Ui, p: Pos2) {
     for pressed in [true, false] {
         u.frame(vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
     }
@@ -26,7 +26,7 @@ fn id(v: &Value) -> NodeId {
 }
 
 /// The app on a new board.
-fn board() -> Ui {
+pub(crate) fn board() -> Ui {
     let mut s = Session::new();
     s.execute("file.newBoard", &json!({})).unwrap();
     let mut u = Ui::new(s);
@@ -40,10 +40,10 @@ fn pill(u: &Ui) -> Rect {
 }
 
 /// The left edge of board toolbar group `i` (button 32 wide, a 16-wide caret 2 after it on the
-/// groups with flyouts, 8 between): move, ink, sticky, shapes, connector, text, section, stamp,
-/// comment.
+/// groups with flyouts, 8 between): move, ink, sticky, shapes, connector, text and code, section,
+/// stamp, comment.
 fn group_x(u: &Ui, i: usize) -> f32 {
-    const WIDTHS: [f32; 9] = [58.0, 58.0, 58.0, 58.0, 40.0, 40.0, 40.0, 58.0, 40.0];
+    const WIDTHS: [f32; 9] = [58.0, 58.0, 58.0, 58.0, 40.0, 58.0, 40.0, 58.0, 40.0];
     pill(u).min.x + 8.0 + WIDTHS.iter().take(i).sum::<f32>()
 }
 
@@ -298,6 +298,81 @@ fn a_selected_connector_shows_its_ends_as_handles() {
     }
 }
 
+fn drag_board_ink(u: &mut Ui) -> (Pos2, Pos2, egui::FullOutput) {
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    let start = u.app.to_screen(10.0 / zoom, 20.0 / zoom);
+    u.button(start, true);
+    for i in 1..=5 {
+        let point = u.app.to_screen((10.0 + 14.0 * f64::from(i)) / zoom, (20.0 + 8.0 * f64::from(i % 2)) / zoom);
+        u.frame(vec![Event::PointerMoved(point)]);
+    }
+    let end = u.app.to_screen(94.0 / zoom, 20.0 / zoom);
+    let frame = u.frame_output(vec![Event::PointerMoved(end)]);
+    (start, end, frame)
+}
+
+#[test]
+fn board_marker_preview_keeps_the_stroke_width_when_zoomed_out() {
+    let mut u = board();
+    u.app.session.ds_mut().unwrap().view.zoom = 0.1;
+    u.app.run("tool.marker", json!({"color": "#3067A9"}));
+    u.frame(vec![]);
+    let (start, end, frame) = drag_board_ink(&mut u);
+    let preview = flat(&frame.shapes)
+        .into_iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Path(path)
+                if !path.closed
+                    && path.points.len() >= 3
+                    && path.points.first().is_some_and(|p| p.distance(start) < 0.5)
+                    && path.points.last().is_some_and(|p| p.distance(end) < 0.5) =>
+            {
+                Some(path.stroke)
+            }
+            _ => None,
+        })
+        .expect("the stroke preview connects the sampled points");
+    u.button(end, false);
+    let ds = u.app.session.ds().unwrap();
+    let ink = ds.doc.nodes().find(|node| node.board == Some(BoardItem::Ink)).expect("a completed ink stroke");
+    let width = (ink.stroke.weight * ds.view.zoom) as f32;
+    assert!((preview.width - width).abs() < 0.01, "preview width {} at this zoom, committed width {width}", preview.width);
+    let expected = crate::theme::doc_c32(&u.ctx, ink.strokes[0].solid_color().unwrap());
+    assert_eq!(preview.color, egui::epaint::ColorMode::Solid(expected));
+}
+
+#[test]
+fn board_highlighter_preview_multiplies_with_the_same_backdrop_as_the_committed_stroke() {
+    for background in ["#72C694", "#000000"] {
+        let mut u = board();
+        u.app.session.ds_mut().unwrap().view.zoom = 1.0;
+        u.app.run("page.setBackground", json!({"color": background}));
+        u.app.run("tool.highlighter", json!({"color": "#3067A9"}));
+        u.frame(vec![]);
+        let scale = f64::from(u.ctx.pixels_per_point()) * u.app.session.ds().unwrap().view.zoom;
+        let view = figcraft_render::View { origin: (0.0, 0.0), scale, width: 128, height: 64 };
+        let opts = figcraft_render::Options { background: figcraft_color::Color::from_hex(background), ..Default::default() };
+        let render = |u: &Ui| {
+            let ds = u.app.session.ds().unwrap();
+            figcraft_render::render_view(&u.app.canvas_document(ds).0, ds.page, &view, &opts).unwrap().data().to_vec()
+        };
+        let original = render(&u);
+        let undo = u.app.session.undo_labels(10);
+        let (_, end, _) = drag_board_ink(&mut u);
+        let preview = render(&u);
+        assert!(!u.app.session.doc().unwrap().nodes().any(|node| node.board == Some(BoardItem::Ink)));
+        assert_eq!(u.app.session.undo_labels(10), undo, "preview does not add undo entries");
+        u.button(end, false);
+        let committed = render(&u);
+        assert!(preview == committed, "preview and final ink should blend identically over {background}");
+        assert_eq!(committed == original, background == "#000000", "Multiply should preserve black and darken colour");
+        let (_, end, _) = drag_board_ink(&mut u);
+        u.app.session.escape().unwrap();
+        u.button(end, false);
+        assert!(render(&u) == committed, "Escape discards the second preview");
+    }
+}
+
 #[test]
 fn the_board_grid_follows_its_settings() {
     let mut u = board();
@@ -364,6 +439,44 @@ fn preferences_set_the_board_grid_and_the_default_dots_keep_their_size() {
     assert!(has_text(&shapes, "Board grid") && !has_text(&shapes, "Spacing"));
 }
 
+/// The bar over a table: its colours go on the cell clicked in it, or on every cell.
+#[test]
+fn the_bars_colours_go_on_the_picked_cell_or_the_whole_table() {
+    let mut u = board();
+    let t = id(&u.app.run("board.table", json!({"rows": 2, "columns": 2, "x": 0, "y": 0})).unwrap());
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let cell_of = |u: &Ui, r: usize, c: usize| {
+        let d = u.app.session.doc().unwrap();
+        let row = d.node(t).unwrap().children[r];
+        d.node(row).unwrap().children[c]
+    };
+    let filled = |u: &Ui, n: NodeId| !u.app.session.doc().unwrap().node(n).unwrap().fills.is_empty();
+    let swatch = |u: &mut Ui| {
+        let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+        let b = tree.iter().map(|(_, n)| n).find(|n| n.label() == Some("Blue")).and_then(|n| n.bounds()).unwrap();
+        pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    };
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let (a, b) = (cell_of(&u, 1, 1), cell_of(&u, 1, 0));
+    let at = u.app.to_screen(240.0, 60.0);
+    click(&mut u, at);
+    assert_eq!(figcraft_engine::board_table::active_cell(&u.app.session), Some(a));
+    let blue = swatch(&mut u);
+    click(&mut u, blue);
+    assert!(filled(&u, a) && !filled(&u, b), "only the picked cell");
+    // Off the table and back: the table again, not the cell.
+    let off = u.app.to_screen(900.0, 700.0);
+    click(&mut u, off);
+    click(&mut u, at);
+    assert_eq!(u.app.session.selection(), [t]);
+    assert_eq!(figcraft_engine::board_table::active_cell(&u.app.session), None);
+    let blue = swatch(&mut u);
+    click(&mut u, blue);
+    assert!(filled(&u, b), "the whole table");
+}
+
 /// Moving a selected connector's end with the mouse: it snaps to a side, and with Cmd/Ctrl held it
 /// goes where the pointer is on the object.
 #[test]
@@ -401,7 +514,7 @@ fn cmd_while_moving_a_connector_end_places_it_on_the_object() {
 }
 
 /// `board.mindMap` at the page's origin: the first node, its three children and their branches.
-fn mind_map(u: &mut Ui) -> (NodeId, [NodeId; 3], [NodeId; 3]) {
+pub(crate) fn mind_map(u: &mut Ui) -> (NodeId, [NodeId; 3], [NodeId; 3]) {
     let out = u.app.run("board.mindMap", json!({"x": 0, "y": 0})).unwrap();
     u.frame(vec![]);
     u.frame(vec![]);
@@ -437,7 +550,7 @@ fn text_of_node(u: &Ui, n: NodeId) -> String {
     u.app.session.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters.clone()
 }
 
-fn select(u: &mut Ui, ids: &[NodeId]) {
+pub(crate) fn select(u: &mut Ui, ids: &[NodeId]) {
     u.app.session.execute("select.set", &json!({"ids": ids})).unwrap();
     u.frame(vec![]);
     u.frame(vec![]);
@@ -539,7 +652,7 @@ fn the_bar_colours_and_sizes_a_node_and_restyles_a_branch_without_line_types() {
     let (_, [c0, c1, _], lines) = mind_map(&mut u);
     select(&mut u, &[c0]);
     let r = bar(&u).expect("the bar shows");
-    assert_eq!(r.width(), 336.0);
+    assert_eq!(r.width(), 436.0, "colours, text sizes, then the layout menu");
     let text = figcraft_engine::board::text_of(u.app.session.doc().unwrap(), c0).unwrap();
     let ink = u.app.session.doc().unwrap().node(text).unwrap().fills.clone();
     click(&mut u, pos2(r.min.x + 8.0 + 5.0 * 24.0 + 10.0, r.center().y));
@@ -642,4 +755,58 @@ fn a_selected_sticky_has_a_size_menu_instead_of_the_size_cells() {
     u.frame(vec![]);
     let shapes = flat(&u.frame_output(vec![]).shapes);
     assert!(has_text(&shapes, "Large") && !has_text(&shapes, "Small"), "the menu reads Large");
+}
+
+fn code_language(u: &Ui, block: NodeId) -> Option<figcraft_doc::CodeLanguage> {
+    match u.app.session.doc().unwrap().node(block)?.board {
+        Some(BoardItem::CodeBlock { language }) => Some(language),
+        _ => None,
+    }
+}
+
+#[test]
+fn the_text_flyout_and_the_backtick_key_choose_the_code_block_tool_a_click_places_and_types_in() {
+    let mut u = board();
+    let caret = pos2(group_x(&u, 5) + 42.0, pill(&u).center().y);
+    click(&mut u, caret);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    click(&mut u, text_center(&shapes, "Code block"));
+    assert_eq!(u.app.session.tool.tool, ToolId::CodeBlock);
+    assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
+    u.app.run("tool.set", json!({"tool": "move"}));
+    press(&mut u, Key::Backtick, Modifiers::NONE);
+    assert_eq!(u.app.session.tool.tool, ToolId::CodeBlock);
+    let at = u.app.canvas.rect.center();
+    let p = u.app.to_page(at);
+    click(&mut u, at);
+    let block = typing_in(&u).expect("typing in the new block");
+    let b = u.app.session.doc().unwrap().world_bounds(block).unwrap();
+    assert!((b.center().x - p.x).abs() < 0.01 && (b.center().y - p.y).abs() < 0.01, "{b:?} round {p:?}");
+    assert_eq!(code_language(&u, block), Some(figcraft_doc::CodeLanguage::Typescript));
+    u.frame(vec![Event::Text("let a = 1;".into())]);
+    assert_eq!(text_of_node(&u, block), "let a = 1;");
+    assert_eq!(u.app.session.tool.tool, ToolId::Move);
+}
+
+#[test]
+fn a_selected_code_block_has_a_language_menu() {
+    let mut u = board();
+    let block = id(&u.app.session.execute("board.codeBlock", &json!({"x": 0, "y": 0, "text": "x = 1"})).unwrap());
+    select(&mut u, &[block]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "TypeScript"), "the menu reads TypeScript");
+    let b = bar(&u).expect("the bar shows");
+    click(&mut u, pos2(b.min.x + 8.0 + 50.0, b.center().y));
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    for name in ["✓ TypeScript", "    Bash", "    Plain text", "    Python"] {
+        assert!(has_text(&shapes, name), "{name:?} in the menu");
+    }
+    click(&mut u, text_center(&shapes, "    Python"));
+    assert_eq!(code_language(&u, block), Some(figcraft_doc::CodeLanguage::Python));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Python") && !has_text(&shapes, "TypeScript"), "the menu reads Python");
+    // Undo puts the language back.
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(code_language(&u, block), Some(figcraft_doc::CodeLanguage::Typescript));
 }

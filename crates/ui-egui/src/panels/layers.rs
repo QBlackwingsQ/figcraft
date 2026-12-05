@@ -36,6 +36,16 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     if let Some(op) = figcraft_engine::booleans::distinct_op(doc, id) {
         return op_icon(op);
     }
+    // A shape filled with a video shows the video mark.
+    let shape =
+        matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Vector { .. });
+    if shape
+        && n.fills.iter().any(
+            |f| matches!(&f.kind, figcraft_color::PaintKind::Image(img) if figcraft_render::images::is_video(&img.image, doc.images.get(&img.image))),
+        )
+    {
+        return Icon::Video;
+    }
     match &n.kind {
         NodeKind::Page { .. } => Icon::Page,
         NodeKind::Frame if figcraft_engine::components::is_slot(doc, id) => Icon::Slot,
@@ -79,8 +89,9 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     }
 }
 
-/// The slim icon rail at the far left: main menu, File, Assets, Variables.
-pub fn rail(app: &mut FigApp, ui: &mut Ui) {
+/// The slim icon rail at the far left: main menu, File, Assets, Variables. Returns whether one of
+/// its controls has the keyboard.
+pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     let t = Tokens::get(ui.ctx());
     let r = ui.max_rect();
     let mut y = r.min.y + 8.0;
@@ -91,6 +102,7 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
         ui.painter().rect_filled(lr, CornerRadius::same(6), t.hover);
     }
     icons::paint(ui.painter(), Rect::from_center_size(lr.center(), vec2(18.0, 18.0)), Icon::Logo, t.icon);
+    let mut focused = lresp.has_focus();
     if lresp.clicked() {
         app.ui.main_menu = !app.ui.main_menu;
     }
@@ -100,12 +112,25 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
     y += 44.0;
     ui.painter().line_segment([pos2(r.min.x + 18.0, y), pos2(r.max.x - 18.0, y)], Stroke::new(1.0, t.border));
     y += 12.0;
-    let items =
-        [(Icon::Page, tr("File"), Some(LeftTab::File)), (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)), (Icon::Styles, tr("Variables"), None)];
+    let mut items = vec![
+        (Icon::Page, tr("File"), Some(LeftTab::File)),
+        (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
+        (Icon::Styles, tr("Variables"), None),
+    ];
+    // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    // Icon libraries are downloaded, so the browser build has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
+    if crate::dialogs::plugins_ui::any_docked(app) {
+        items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
+    }
     for (icon, label, tab) in items {
         let ir = Rect::from_center_size(pos2(r.center().x, y + 18.0), vec2(40.0, 36.0));
         let hit = Rect::from_min_max(pos2(r.min.x, y), pos2(r.max.x, y + 56.0));
         let resp = ui.interact(hit, ui.scope_id().with(("rail", label)), Sense::click()).tip(label);
+        focused |= resp.has_focus();
         let active = tab.is_some_and(|tb| tb == app.ui.left_tab && !app.ui.left_collapsed && !app.ui.versions.open);
         if tab.is_some() {
             a11y::tab(&resp, label, active);
@@ -129,6 +154,9 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
                         app.ui.open_left_panel();
                     }
                     app.ui.versions = Default::default();
+                    // Remember whether the window should open on the Agent tab next time.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    app.chat.remember_tab(tb == LeftTab::Agent && !app.ui.left_collapsed);
                 }
                 None => {
                     app.ui.variables.get_or_insert_with(Default::default);
@@ -137,34 +165,63 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
         }
         y += 68.0;
     }
+    focused
 }
 
 /// Draw the left panel: versions when open, otherwise the file/Assets header with in-place
-/// file rename and collapse control, followed by Pages and Layers or the Assets panel.
+/// file rename, branch/version menu and collapse control, followed by Pages and Layers or Assets.
 pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if app.ui.versions.open {
         crate::versions::panel(app, ui);
         return;
     }
+    // The Agent tab is the conversation alone: no file header, Pages or Layers.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.ui.left_tab == LeftTab::Agent {
+        crate::chat::panel(app, ui);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
-    // Header: file name (or "Assets") + drafts + collapse.
+    // Header: file name (or "Assets") + branch menu + collapse.
     let (head, _) = ui.allocate_exact_size(vec2(full.width(), 64.0), Sense::hover());
     // Laid out left to right, mirrored inside the header in a right-to-left window.
     let rtl = crate::widgets::rtl(ui);
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     let fx = |x: f32| crate::widgets::flip_x(rtl, head, x);
-    if app.ui.left_tab == LeftTab::Assets {
-        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, tr("Assets"), semibold(13.0), t.text);
+    if let Some(title) = match app.ui.left_tab {
+        LeftTab::Assets => Some(tr("Assets")),
+        LeftTab::Plugins => Some(tr("Plugins")),
+        // Reached only in the browser build, where the tab has no conversation.
+        LeftTab::Agent => Some(tr("Agent")),
+        LeftTab::Icons => Some(tr("Icons")),
+        LeftTab::File => None,
+    } {
+        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
     } else {
-        let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
+        let main_idx = figcraft_engine::branches::file_tab(&app.session);
+        let on_branch = app.session.ds().ok().is_some_and(|d| d.branch_of.is_some());
         let nr = Rect::from_min_max(pos2(head.min.x + 14.0, head.min.y + 14.0), pos2(head.max.x - 48.0, head.min.y + 34.0));
         let nr = crate::widgets::flip_rect(rtl, head, nr);
         let start = std::mem::take(&mut app.ui.rename_file);
-        if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
-            app.run("file.rename", json!({"name": new}));
+        if on_branch {
+            let main_name = app.session.docs.get(main_idx).map(|d| d.doc.name.clone()).unwrap_or_default();
+            let text_w = (nr.width() - 4.0).max(0.0);
+            let shown = crate::widgets::elide_font(ui, &main_name, text_w, semibold(13.0));
+            let tx = if rtl { nr.max.x - 2.0 } else { nr.min.x + 2.0 };
+            ui.painter().text(pos2(tx, nr.center().y), align, &shown, semibold(13.0), t.text);
+            let resp = ui.interact(nr, ui.scope_id().with("branch_main_name"), Sense::hover());
+            a11y::label(&resp, &main_name);
+            if shown != main_name {
+                resp.on_hover_text(&main_name);
+            }
+        } else {
+            let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
+            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
+                app.run("file.rename", json!({"name": new}));
+            }
         }
-        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 46.0), align, tr("Drafts"), regular(11.0), t.text_secondary);
+        branch_header(app, ui, head, rtl);
     }
     let hr = Rect::from_center_size(pos2(fx(head.max.x - 24.0), head.min.y + 24.0), vec2(24.0, 24.0));
     // Minimize, by the file name: "click Minimize next to the file name to collapse the
@@ -179,11 +236,187 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     }
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, t.border));
     match app.ui.left_tab {
-        LeftTab::File => {
+        // The browser build has no agent: its tab shows the file.
+        LeftTab::File | LeftTab::Agent => {
             pages(app, ui);
             layers(app, ui);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        LeftTab::Icons => crate::icons_panel::show(app, ui),
+        // Never chosen in the browser build, which has no icon libraries.
+        #[cfg(target_arch = "wasm32")]
+        LeftTab::Icons => {}
         LeftTab::Assets => crate::assets_panel::show(app, ui),
+        LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
+    }
+}
+
+/// Branch and version control trigger below the file name: shows Main or the active branch,
+/// with a menu to switch or create branches, review and merge, save a version, or open history.
+fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
+    use figcraft_engine::branches::BranchState;
+
+    enum MenuAction {
+        SwitchMain(u64),
+        OpenBranch(String),
+        Review,
+        Archive,
+        CreateBranch(u64, bool),
+        SaveVersion,
+        ShowHistory,
+    }
+
+    let t = Tokens::get(ui.ctx());
+    let main_idx = figcraft_engine::branches::file_tab(&app.session);
+    let current_branch_id: Option<String> = app.session.ds().ok().and_then(|d| d.branch_of.as_ref().map(|(_, id)| id.clone()));
+    let (main_uid, main_name, branches): (u64, String, Vec<(String, String, BranchState)>) = app
+        .session
+        .docs
+        .get(main_idx)
+        .map(|m| (m.uid, m.doc.name.clone(), m.branches.iter().map(|b| (b.id.clone(), b.name.clone(), b.state)).collect()))
+        .unwrap_or_default();
+    let main_in_window = app.shows(main_uid);
+    let active_count = branches.iter().filter(|(_, _, s)| *s == BranchState::Active).count();
+    let current_branch = current_branch_id.as_deref().and_then(|id| branches.iter().find(|(bid, _, _)| bid == id));
+
+    let state_label = |state: BranchState| match state {
+        BranchState::Active => tr("Active"),
+        BranchState::Merged => tr("Merged"),
+        BranchState::Archived => tr("Archived"),
+    };
+
+    let (label, on_active_branch, font, text_col, icon_col) = match current_branch {
+        Some((_, bname, BranchState::Active)) => (bname.clone(), true, semibold(11.0), t.accent_text, t.accent_text),
+        Some((_, bname, st)) => (format!("{bname} · {}", state_label(*st)), false, regular(11.0), t.text_secondary, t.icon_secondary),
+        None if active_count > 0 => {
+            (trf("Main · {n}", &[("n", &active_count.to_string())]), false, regular(11.0), t.text_secondary, t.icon_secondary)
+        }
+        None => (tr("Main").to_string(), false, regular(11.0), t.text_secondary, t.icon_secondary),
+    };
+
+    const ICON_W: f32 = 12.0;
+    const CHEV_W: f32 = 10.0;
+    const PAD_X: f32 = 6.0;
+    const GAP: f32 = 4.0;
+    let max_pill_w = (head.width() - 24.0).max(40.0);
+    let max_label_w = (max_pill_w - PAD_X * 2.0 - ICON_W - CHEV_W - GAP * 2.0).max(16.0);
+    let shown = crate::widgets::elide_font(ui, &label, max_label_w, font.clone());
+    let galley = ui.painter().layout_no_wrap(shown, font, Color32::PLACEHOLDER);
+    let pill_w = (PAD_X * 2.0 + ICON_W + GAP + galley.size().x + GAP + CHEV_W).min(max_pill_w);
+    let pill_ltr = Rect::from_min_size(pos2(head.min.x + 10.0, head.min.y + 35.0), vec2(pill_w, 24.0));
+    let pill = crate::widgets::flip_rect(rtl, head, pill_ltr);
+
+    let tip = match current_branch {
+        Some(_) => trf("Branch of {file}", &[("file", &main_name)]),
+        None => tr("Branches and version history").to_string(),
+    };
+    let resp = ui.interact(pill, Id::unique("branch_menu_button"), Sense::click()).tip(&tip);
+    let open = a11y::menu_open(&resp);
+    let a11y_label = trf("{label}, branches and version history", &[("label", &label)]);
+    a11y::menu_button(&resp, &a11y_label, open);
+    a11y::ring_around(ui, pill, &resp);
+
+    if open {
+        ui.painter().rect_filled(pill, CornerRadius::same(5), t.selected_row);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(pill, CornerRadius::same(5), t.hover);
+    }
+
+    let (text_col, icon_col, chev_col) = if open { (t.accent_text, t.accent_text, t.accent_text) } else { (text_col, icon_col, t.icon_secondary) };
+    let cy = pill.center().y;
+    if rtl {
+        let icon_x = pill.max.x - PAD_X - ICON_W / 2.0;
+        let text_x = pill.max.x - PAD_X - ICON_W - GAP - galley.size().x;
+        let chev_x = pill.min.x + PAD_X + CHEV_W / 2.0;
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(icon_x, cy), Vec2::splat(ICON_W)), Icon::Branch, icon_col);
+        ui.painter().galley(pos2(text_x, cy - galley.size().y / 2.0), galley, text_col);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(chev_x, cy), Vec2::splat(CHEV_W)), Icon::Chevron, chev_col);
+    } else {
+        let icon_x = pill.min.x + PAD_X + ICON_W / 2.0;
+        let text_x = pill.min.x + PAD_X + ICON_W + GAP;
+        let chev_x = pill.max.x - PAD_X - CHEV_W / 2.0;
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(icon_x, cy), Vec2::splat(ICON_W)), Icon::Branch, icon_col);
+        ui.painter().galley(pos2(text_x, cy - galley.size().y / 2.0), galley, text_col);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(chev_x, cy), Vec2::splat(CHEV_W)), Icon::Chevron, chev_col);
+    }
+
+    let mut chosen = None;
+    let save_key = crate::shortcuts::shortcut("file.saveVersion").unwrap_or("");
+    crate::right::menu_popup(&resp).width(220.0).show(|ui| {
+        if crate::right::menu_check(ui, current_branch_id.is_none(), tr("Main"), "") {
+            if current_branch_id.is_some() {
+                chosen = Some(MenuAction::SwitchMain(main_uid));
+            }
+            ui.close();
+        }
+        for (id, bname, st) in &branches {
+            let is_cur = current_branch_id.as_deref() == Some(id.as_str());
+            if *st != BranchState::Active && !is_cur {
+                continue;
+            }
+            let row_label = if *st == BranchState::Active { bname.clone() } else { format!("{bname} · {}", state_label(*st)) };
+            if crate::right::menu_check(ui, is_cur, &row_label, "") {
+                if !is_cur {
+                    chosen = Some(MenuAction::OpenBranch(id.clone()));
+                }
+                ui.close();
+            }
+        }
+        ui.separator();
+        if on_active_branch {
+            if crate::right::menu_item_beside_checks(ui, tr("Review and merge"), "") {
+                chosen = Some(MenuAction::Review);
+                ui.close();
+            }
+            if crate::right::menu_item_beside_checks(ui, tr("Archive branch"), "") {
+                chosen = Some(MenuAction::Archive);
+                ui.close();
+            }
+            ui.separator();
+        }
+        if main_in_window && crate::right::menu_item_beside_checks(ui, tr("Create branch…"), "") {
+            chosen = Some(MenuAction::CreateBranch(main_uid, current_branch_id.is_some()));
+            ui.close();
+        }
+        if crate::right::menu_item_beside_checks(ui, tr("Save to version history…"), save_key) {
+            chosen = Some(MenuAction::SaveVersion);
+            ui.close();
+        }
+        if crate::right::menu_item_beside_checks(ui, tr("Show version history"), "") {
+            chosen = Some(MenuAction::ShowHistory);
+            ui.close();
+        }
+    });
+
+    match chosen {
+        Some(MenuAction::SwitchMain(uid)) => crate::windows::focus_doc(app, ui.ctx(), uid),
+        Some(MenuAction::OpenBranch(id)) => {
+            let open_uid = figcraft_engine::branches::tab_of(&app.session, main_uid, &id).and_then(|i| app.session.docs.get(i)).map(|d| d.uid);
+            if let Some(uid) = open_uid
+                && !app.shows(uid)
+            {
+                crate::windows::focus_doc(app, ui.ctx(), uid);
+            } else {
+                app.run("branch.open", json!({"id": id}));
+            }
+        }
+        Some(MenuAction::Review) => crate::branch_ui::open(app, None),
+        Some(MenuAction::Archive) => {
+            if app.run("branch.archive", json!({})).is_some() {
+                app.toast(tr("Branch archived"));
+            }
+        }
+        Some(MenuAction::CreateBranch(uid, from_branch)) => {
+            if from_branch {
+                crate::windows::focus_doc(app, ui.ctx(), uid);
+            }
+            crate::versions::start_branch(app);
+        }
+        Some(MenuAction::SaveVersion) => crate::versions::start_save(app),
+        Some(MenuAction::ShowHistory) => {
+            app.run("file.versionHistory", json!({}));
+        }
+        None => {}
     }
 }
 
@@ -346,8 +579,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 }
                 // Copy link to page (#2379); a divider can't be linked.
                 if !divider && ui.button(tr("Copy link to page")).clicked() {
-                    app.clipboard_set_text(&format!("figcraft://node/{}", id.0));
-                    app.toast(tr("Link copied"));
+                    crate::menus::copy_link(app, id);
                     ui.close();
                 }
                 // The page the file opens on, for everyone (#1817); a divider can't be one.

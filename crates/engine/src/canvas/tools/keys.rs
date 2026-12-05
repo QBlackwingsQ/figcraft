@@ -65,9 +65,15 @@ impl Session {
     /// `deep`: it reaches through a nested frame, component or instance where that has no
     /// visible fill (see [`figcraft_doc::geometry::HitOpts::deep`]).
     pub fn hit_pick(&self, doc: &Document, page: NodeId, p: Point, tol: f64, deep: bool) -> Option<NodeId> {
-        let opts = figcraft_doc::geometry::HitOpts { deep, ..Default::default() };
+        self.hit_pick_opts(doc, page, p, tol, figcraft_doc::geometry::HitOpts { deep, ..Default::default() })
+    }
+
+    /// [`Session::hit_pick`] with `opts`: a right-click reaches locked layers too, so its menu can
+    /// unlock the one under the pointer.
+    pub fn hit_pick_opts(&self, doc: &Document, page: NodeId, p: Point, tol: f64, opts: figcraft_doc::geometry::HitOpts) -> Option<NodeId> {
         let sel = self.selection();
         let result = crate::booleans::result_outline(doc, &sel);
+        let image = |paint: &figcraft_color::ImagePaint, n: &figcraft_doc::Node, lp: Point| crate::canvas::image_hit::coverage(doc, paint, n, lp);
         let focus = self.ds().ok().and_then(crate::DocState::focused);
         // Outline mode draws no fills: shapes are clicked on their outlines, reaching what's behind.
         if let Some(v) = self.ds().ok().map(|d| &d.view).filter(|v| v.outlines) {
@@ -76,8 +82,8 @@ impl Session {
             return figcraft_doc::geometry::hit_outlines(doc, focus.unwrap_or(page), p, tol, Some(&result), also);
         }
         match focus {
-            Some(f) => figcraft_doc::geometry::hit_in_opts(doc, f, p, tol, Some(&result), opts),
-            None => figcraft_doc::geometry::hit_leaf_opts(doc, page, p, tol, Some(&result), opts),
+            Some(f) => figcraft_doc::geometry::hit_in_opts(doc, f, p, tol, Some(&result), opts, Some(&image)),
+            None => figcraft_doc::geometry::hit_leaf_opts(doc, page, p, tol, Some(&result), opts, Some(&image)),
         }
     }
 
@@ -121,6 +127,7 @@ impl Session {
         }
         if self.tool.busy() {
             self.tool.gesture = Gesture::None;
+            self.tool.highlighter_preview = None;
             self.tool.overlay = Overlay::default();
             return self.cancel_interaction();
         }

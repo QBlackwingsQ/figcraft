@@ -91,6 +91,26 @@ fn word_selection_classes() {
     assert_eq!(sel(&s), (19, 19), "carets clamp to the text");
 }
 
+/// Thai vowels and tone marks belong to their letter's word: Alt+Arrow, Alt+Backspace and
+/// double-click don't stop at them.
+#[test]
+fn thai_marks_belong_to_their_word() {
+    let (mut s, id) = setup("กี่ปี น้ำ");
+    begin(&mut s, id, Some(0), false).unwrap();
+    key(&mut s, "Right", false, true, false).unwrap();
+    assert_eq!(sel(&s), (5, 5), "past กี่ปี, not at its tone mark");
+    select_word(&mut s, 1).unwrap();
+    assert_eq!(sel(&s), (0, 5), "double-click on the vowel selects the word");
+    select_word(&mut s, 8).unwrap();
+    assert_eq!(sel(&s), (6, 9));
+    set_caret(&mut s, 9, false).unwrap();
+    key(&mut s, "Left", false, true, false).unwrap();
+    assert_eq!(sel(&s), (6, 6));
+    key(&mut s, "Backspace", false, true, false).unwrap();
+    assert_eq!(data(&s, id).characters, "น้ำ", "the whole word before the caret goes, marks and all");
+    end(&mut s).unwrap();
+}
+
 #[test]
 fn keyboard_navigation_and_extension() {
     let (mut s, id) = setup("one two\nthree");
@@ -208,6 +228,12 @@ fn text_commands_apply_to_edited_range() {
     assert_eq!(data(&s, id).list, ListStyle::Numbered);
     // Every Text-menu command runs while editing.
     for item in crate::catalog::MENU.iter().filter(|i| i.id.starts_with("text.")) {
+        // Replace math with result refuses text that isn't math, and editing goes on.
+        if item.id == "text.calculate" {
+            assert!(s.execute(item.id, &json!({})).is_err());
+            assert!(crate::textedit::selected_range(&s).is_some());
+            continue;
+        }
         let p = if item.id == "text.link" { json!({"url": "u"}) } else { json!({}) };
         if crate::find_command(item.id).is_some() {
             s.execute(item.id, &p).unwrap_or_else(|e| panic!("{}: {e}", item.id));
@@ -595,7 +621,7 @@ fn rich_text_pastes_its_runs_and_drops_a_link_to_a_style_this_file_lacks() {
 #[test]
 fn copied_characters_bring_the_image_their_fill_uses_into_another_file() {
     let (mut source, id) = setup("ab");
-    let data = figcraft_doc::ImageData { bytes: std::sync::Arc::new(vec![1, 2, 3]), width: 2, height: 2 };
+    let data = figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 2, 2);
     {
         let doc = source.doc_mut().unwrap();
         doc.images.insert("pic".into(), data.clone());
